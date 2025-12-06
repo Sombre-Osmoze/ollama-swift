@@ -146,6 +146,9 @@ public final class Client: Sendable {
 
                 do {
                     let request = try createRequest(method, path, params: params)
+                    
+                    #if canImport(Darwin)
+                    // Use bytes API on Apple platforms
                     let (bytes, response) = try await session.bytes(for: request)
                     let httpResponse = try validateResponse(response)
 
@@ -186,6 +189,45 @@ public final class Client: Sendable {
                             }
                         }
                     }
+                    #else
+                    // Use data API on non-Apple platforms (streaming not fully supported)
+                    let (data, response) = try await session.data(for: request)
+                    let httpResponse = try validateResponse(response)
+
+                    guard (200..<300).contains(httpResponse.statusCode) else {
+                        if let errorDetail = try? decoder.decode(
+                            ErrorResponse.self, from: data)
+                        {
+                            throw Error.responseError(
+                                response: httpResponse, detail: errorDetail.error)
+                        }
+
+                        if let string = String(data: data, encoding: .utf8) {
+                            throw Error.responseError(response: httpResponse, detail: string)
+                        }
+
+                        throw Error.responseError(
+                            response: httpResponse, detail: "Invalid response")
+                    }
+
+                    // Process the data line by line
+                    var buffer = data
+                    while let newlineIndex = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                        let chunk = buffer[..<newlineIndex]
+                        buffer = buffer[buffer.index(after: newlineIndex)...]
+
+                        if !chunk.isEmpty {
+                            let decoded = try decoder.decode(T.self, from: chunk)
+                            continuation.yield(decoded)
+                        }
+                    }
+                    
+                    // Process any remaining data
+                    if !buffer.isEmpty {
+                        let decoded = try decoder.decode(T.self, from: buffer)
+                        continuation.yield(decoded)
+                    }
+                    #endif
 
                     continuation.finish()
                 } catch {
